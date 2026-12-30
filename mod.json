@@ -1,0 +1,10 @@
+{
+  "Name": "PumpkinCheats",
+  "Version": "0.1.0",
+  "LoaderVersion": "0.7.0",
+  "GameVersion": "1.0.6",
+  "Author": "SurGamingOnInsulin",
+  "Description": "God mode (no stamina loss), fly, noclip and speed. Hotkeys in cheats.ini.",
+  "Dll": "PumpkinCheats.dll",
+  "Enabled": true
+}

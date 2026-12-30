@@ -1,0 +1,75 @@
+name: Build and release
+
+# Builds PumpkinCheats.dll on every push and pull request and uploads the mod zip
+# (PumpkinCheats.dll, mod.json, cheats.ini) as a workflow artifact.
+# On main it also publishes a GitHub release, but only when the version in mod.json
+# has no release yet, so bump "Version" in mod.json to ship a new one.
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: windows-latest
+    defaults:
+      run:
+        shell: pwsh
+    steps:
+      - name: Check out
+        uses: actions/checkout@v4
+
+      - name: Check out PumpkinLoader (headers)
+        uses: actions/checkout@v4
+        with:
+          repository: surgamingoninsulin/PumpkinLoader
+          path: PumpkinLoader
+
+      - name: Read version from mod.json
+        id: meta
+        run: |
+          $version = (Get-Content mod.json -Raw | ConvertFrom-Json).Version
+          if (-not $version) { Write-Error "mod.json has no Version field"; exit 1 }
+          "version=$version"                   >> $env:GITHUB_OUTPUT
+          "tag=v$version"                      >> $env:GITHUB_OUTPUT
+          "zip=PumpkinCheats-$version.zip"     >> $env:GITHUB_OUTPUT
+
+      - name: Configure
+        run: cmake -S . -B build -A x64 -DPUMPKINLOADER_DIR="$PWD/PumpkinLoader"
+
+      - name: Build
+        run: cmake --build build --config Release
+
+      - name: Build zip
+        run: |
+          $files = 'build/mod/PumpkinCheats.dll', 'build/mod/mod.json', 'build/mod/cheats.ini'
+          foreach ($f in $files) { if (-not (Test-Path $f)) { Write-Error "missing $f"; exit 1 } }
+          Compress-Archive -Path $files -DestinationPath "${{ steps.meta.outputs.zip }}" -Force
+          Add-Type -AssemblyName System.IO.Compression.FileSystem
+          [IO.Compression.ZipFile]::OpenRead("$PWD/${{ steps.meta.outputs.zip }}").Entries |
+            Format-Table FullName, Length
+
+      - name: Upload artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: PumpkinCheats-${{ steps.meta.outputs.version }}
+          path: build/mod/*
+
+      - name: Publish release (new version only)
+        if: github.event_name != 'pull_request' && github.ref == 'refs/heads/main'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release view "${{ steps.meta.outputs.tag }}" *> $null
+          if ($LASTEXITCODE -eq 0) {
+            "Release ${{ steps.meta.outputs.tag }} already exists, nothing to do."
+            exit 0
+          }
+          gh release create "${{ steps.meta.outputs.tag }}" "${{ steps.meta.outputs.zip }}" `
+            --title "PumpkinCheats ${{ steps.meta.outputs.version }}" `
+            --target "${{ github.sha }}" `
+            --generate-notes
