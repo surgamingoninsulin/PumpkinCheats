@@ -2,16 +2,23 @@ name: Build and release
 
 # Builds PumpkinCheats.dll on every push and pull request and uploads the mod zip
 # (PumpkinCheats.dll, mod.json, cheats.ini) as a workflow artifact.
-# On main it also publishes a GitHub release, but only when the version in mod.json
-# has no release yet, so bump "Version" in mod.json to ship a new one.
+# Every push to main that changes a file also releases a new version (README/LICENSE/workflow-only
+# pushes don't). The version is "Version" in mod.json: if it already has a release, the last
+# number goes up by one (0.1.0 -> 0.1.1) and that change is committed back, so run `git pull`
+# before your next push. To jump to 0.2.0 yourself, set it in mod.json and push.
 on:
   push:
     branches: [main]
+    paths-ignore: ["**.md", "LICENSE", ".github/**"]
   pull_request:
   workflow_dispatch:
 
 permissions:
   contents: write
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
 
 jobs:
   build:
@@ -29,14 +36,30 @@ jobs:
           repository: surgamingoninsulin/PumpkinLoader
           path: PumpkinLoader
 
-      - name: Read version from mod.json
+      - name: Pick the version
         id: meta
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE: ${{ github.event_name != 'pull_request' && github.ref == 'refs/heads/main' }}
         run: |
-          $version = (Get-Content mod.json -Raw | ConvertFrom-Json).Version
-          if (-not $version) { Write-Error "mod.json has no Version field"; exit 1 }
-          "version=$version"                   >> $env:GITHUB_OUTPUT
-          "tag=v$version"                      >> $env:GITHUB_OUTPUT
-          "zip=PumpkinCheats-$version.zip"     >> $env:GITHUB_OUTPUT
+          v=$(sed -nE 's/.*"Version"[[:space:]]*:[[:space:]]*"([^"]*)".*/\1/p' mod.json | head -n1)
+          [ -n "$v" ] || { echo "mod.json has no Version field" >&2; exit 1; }
+          bumped=false
+          if [ "$RELEASE" = "true" ]; then
+            while gh release view "v$v" >/dev/null 2>&1; do
+              IFS=. read -r a b c <<< "$v"
+              v="$a.${b:-0}.$(( ${c:-0} + 1 ))"
+              bumped=true
+            done
+          fi
+          if $bumped; then
+            sed -i -E "0,/(\"Version\"[[:space:]]*:[[:space:]]*\")[^\"]*\"/s//\1$v\"/" mod.json
+          fi
+          echo "Version: $v (raised: $bumped)"
+          echo "version=$v" >> "$GITHUB_OUTPUT"
+          echo "bumped=$bumped" >> "$GITHUB_OUTPUT"
+          echo "zip=PumpkinCheats-$v.zip" >> "$GITHUB_OUTPUT"
 
       - name: Configure
         run: cmake -S . -B build -A x64 -DPUMPKINLOADER_DIR="$PWD/PumpkinLoader"
@@ -59,17 +82,26 @@ jobs:
           name: PumpkinCheats-${{ steps.meta.outputs.version }}
           path: build/mod/*
 
-      - name: Publish release (new version only)
+      - name: Commit the new version
+        id: commit
+        if: github.event_name != 'pull_request' && github.ref == 'refs/heads/main'
+        shell: bash
+        run: |
+          if [ "${{ steps.meta.outputs.bumped }}" = "true" ]; then
+            git config user.name "github-actions[bot]"
+            git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+            git add mod.json
+            git commit -m "Version ${{ steps.meta.outputs.version }} [skip ci]"
+            git push origin HEAD:main
+          fi
+          echo "sha=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
+
+      - name: Publish release
         if: github.event_name != 'pull_request' && github.ref == 'refs/heads/main'
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          gh release view "${{ steps.meta.outputs.tag }}" *> $null
-          if ($LASTEXITCODE -eq 0) {
-            "Release ${{ steps.meta.outputs.tag }} already exists, nothing to do."
-            exit 0
-          }
-          gh release create "${{ steps.meta.outputs.tag }}" "${{ steps.meta.outputs.zip }}" `
+          gh release create "v${{ steps.meta.outputs.version }}" "${{ steps.meta.outputs.zip }}" `
             --title "PumpkinCheats ${{ steps.meta.outputs.version }}" `
-            --target "${{ github.sha }}" `
+            --target "${{ steps.commit.outputs.sha }}" `
             --generate-notes
