@@ -2,7 +2,7 @@
 //
 // Hotkeys (cheats.ini, defaults): F6 god, F7 fly, F8 noclip, F9 speed,
 // Space / Left Ctrl = up / down while flying.
-// Console commands: god, fly, noclip, speed [multiplier]
+// Console commands: god, fly, noclip, speed [multiplier], give <item> [amount], money <amount>, items [text]
 //
 // How it works (all through the PumpkinLoader API, no game files changed):
 //  - finds the local player with GameplayStatics:GetPlayerController(0) -> Controller:K2_GetPawn
@@ -10,6 +10,9 @@
 //    noclip also Actor:SetActorEnableCollision(false)
 //  - god: keeps Main_Character.Stamina at the highest value seen, bCanBeDamaged = false
 //  - speed: multiplies CharacterMovementComponent.MaxWalkSpeed (follows the game's own changes)
+//  - give: Main_Character_PC:PickupItemByName (the game's own pickup: stacking, full bag)
+//  - money: Main_Character_PC:AddCoinsOnServer / GetCoins
+//  - items: the row names of the game's item table (DataTableFunctionLibrary:GetDataTableRowNames)
 #include <PumpkinLoader/PumpkinLoader.h>
 
 #include <windows.h>
@@ -19,8 +22,10 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <algorithm>
 #include <string>
 #include <unordered_map>
+#include <vector>
 
 namespace {
 const PL_API* api = nullptr;
@@ -323,6 +328,133 @@ void OnTick(void*, float dt) {
     ApplyCheats(ch);
 }
 
+// ---- give items / money ----
+struct FNameRaw { int32_t index, number; };
+struct FStr { const wchar_t* data; int32_t num, max; };
+template <class T> struct TArr { T* data; int32_t num, max; };
+
+PL_Object* Fn(const char* path) { return api->FindObject(path); }
+
+std::string ToLower(std::string s) {
+    std::transform(s.begin(), s.end(), s.begin(), [](unsigned char c) { return static_cast<char>(tolower(c)); });
+    return s;
+}
+
+FNameRaw ToName(const std::string& text) {
+    std::wstring w(text.begin(), text.end());
+    Params c(Fn("/Script/Engine.KismetStringLibrary:Conv_StringToName"));
+    c.Set<FStr>("InString", FStr{w.c_str(), static_cast<int32_t>(w.size() + 1), static_cast<int32_t>(w.size() + 1)});
+    c.Call(Fn("/Script/Engine.Default__KismetStringLibrary"));
+    return c.Get<FNameRaw>("ReturnValue");
+}
+
+std::string NameText(FNameRaw n) {
+    Params c(Fn("/Script/Engine.KismetStringLibrary:Conv_NameToString"));
+    c.Set<FNameRaw>("InName", n);
+    c.Call(Fn("/Script/Engine.Default__KismetStringLibrary"));
+    FStr r = c.Get<FStr>("ReturnValue");  // engine memory; a few bytes per item, read once and cached below
+    std::string out;
+    for (int i = 0; r.data && i < r.num && r.data[i]; ++i) out += static_cast<char>(r.data[i] < 128 ? r.data[i] : '?');
+    return out;
+}
+
+// Every row name of the game's item table (read once).
+const std::vector<std::string>& ItemNames() {
+    static std::vector<std::string> names;
+    if (!names.empty()) return names;
+    PL_Object* table = api->FindObject("/Game/Blueprints/Data_Tables/Inventory_Items_Data.Inventory_Items_Data");
+    PL_Object* fn = Fn("/Script/Engine.DataTableFunctionLibrary:GetDataTableRowNames");
+    if (!table || !fn) return names;
+    Params c(fn);
+    c.Set<PL_Object*>("Table", table);
+    c.Call(Fn("/Script/Engine.Default__DataTableFunctionLibrary"));
+    TArr<FNameRaw> rows = c.Get<TArr<FNameRaw>>("OutRowNames");
+    for (int i = 0; rows.data && i < rows.num; ++i) names.push_back(NameText(rows.data[i]));
+    std::sort(names.begin(), names.end(), [](const std::string& a, const std::string& b) { return ToLower(a) < ToLower(b); });
+    return names;
+}
+
+// The item the player means: an exact name (any case), or the only name that contains the text.
+std::string FindItem(const std::string& text, std::vector<std::string>& matches) {
+    const std::string want = ToLower(text);
+    for (const auto& n : ItemNames())
+        if (ToLower(n) == want) return n;
+    for (const auto& n : ItemNames())
+        if (ToLower(n).find(want) != std::string::npos) matches.push_back(n);
+    return matches.size() == 1 ? matches[0] : std::string();
+}
+
+PL_Object* Player() {
+    if (!Resolve() || !LocalCharacter()) return nullptr;  // LocalCharacter also picks the real controller
+    return g_ctx;
+}
+
+int Coins(PL_Object* pc) {
+    Params c(Fn("/Script/PumpkinOnline.Main_Character_PC:GetCoins"));
+    if (!c.fn) return -1;
+    c.Call(pc);
+    return c.Get<int32_t>("ReturnValue");
+}
+
+void CmdGive(void*, const char* args) {
+    char item[128] = {};
+    int amount = 1;
+    if (!args || sscanf(args, "%127s %d", item, &amount) < 1) return Say("Use: give <item> [amount]   (items <text> lists item names)");
+    PL_Object* pc = Player();
+    if (!pc) return Say("Load a save first.");
+    if (ItemNames().empty()) return Say("The game's item list was not found.");
+    std::vector<std::string> matches;
+    std::string name = FindItem(item, matches);
+    if (name.empty()) {
+        if (matches.empty()) return Say((std::string("No item called '") + item + "'. Try: items " + item).c_str());
+        std::string line = std::to_string(matches.size()) + " items match '" + item + "':";
+        for (size_t i = 0; i < matches.size() && i < 8; ++i) line += " " + matches[i];
+        if (matches.size() > 8) line += " ...";
+        return Say(line.c_str());
+    }
+    amount = std::clamp(amount, 1, 999);
+    Params c(Fn("/Script/PumpkinOnline.Main_Character_PC:PickupItemByName"));
+    if (!c.fn) return Say("The game's pickup function was not found.");
+    c.Set<FNameRaw>("Item", ToName(name));
+    c.Set<int32_t>("Amount", amount);
+    c.Call(pc);
+    const int given = amount - std::max(0, c.Get<int32_t>("AmountNotPickedUp"));
+    std::string line = given <= 0 ? "No room in your bag for " + name + "."
+                     : "Gave " + std::to_string(given) + " x " + name + (given < amount ? " (the bag is full)" : "");
+    Say(line.c_str());
+}
+
+void CmdMoney(void*, const char* args) {
+    PL_Object* pc = Player();
+    if (!pc) return Say("Load a save first.");
+    const int amount = args ? atoi(args) : 0;
+    Params c(Fn("/Script/PumpkinOnline.Main_Character_PC:AddCoinsOnServer"));
+    if (amount != 0 && c.fn) {
+        c.Set<int32_t>("Add", amount);
+        c.Call(pc);
+    }
+    std::string line = amount == 0 ? "You have " + std::to_string(Coins(pc)) + " coins. Use: money <amount> (negative takes coins)"
+                                   : std::string(amount > 0 ? "Added " : "Took ") + std::to_string(abs(amount)) + " coins: you have " +
+                                         std::to_string(Coins(pc)) + " now";
+    Say(line.c_str());
+}
+
+void CmdItems(void*, const char* args) {
+    if (!Player()) return Say("Load a save first.");
+    const std::string want = ToLower(args ? args : "");
+    std::string line;
+    int n = 0;
+    for (const auto& name : ItemNames())
+        if (want.empty() || ToLower(name).find(want) != std::string::npos) {
+            line += (n ? ", " : "") + name;
+            ++n;
+        }
+    Logf("items%s%s (%d): %s", want.empty() ? "" : " matching ", want.c_str(), n, line.c_str());  // full list in the console/log
+    std::string chat = std::to_string(n) + " items" + (want.empty() ? "" : " match '" + want + "'") + (n ? ": " + line.substr(0, 300) : "");
+    if (line.size() > 300) chat += " ... (the full list is in the console)";
+    Say(chat.c_str());
+}
+
 // ---- console commands ----
 void CmdGod(void*, const char*) { ToggleGod(); }
 void CmdFly(void*, const char*) { ToggleFly(); }
@@ -372,6 +504,9 @@ extern "C" __declspec(dllexport) int PL_ModInit(const PL_API* a, const char* mod
     api->AddConsoleCommand(kName, "fly", "toggle flying (Space up, Ctrl down)", CmdFly, nullptr);
     api->AddConsoleCommand(kName, "noclip", "toggle noclip (fly through walls)", CmdNoclip, nullptr);
     api->AddConsoleCommand(kName, "speed", "toggle fast walking, or 'speed 3' to set the multiplier", CmdSpeed, nullptr);
+    api->AddConsoleCommand(kName, "give", "give <item> [amount]: put items in your bag", CmdGive, nullptr);
+    api->AddConsoleCommand(kName, "money", "money <amount>: add coins (negative takes them)", CmdMoney, nullptr);
+    api->AddConsoleCommand(kName, "items", "items [text]: list item names for give", CmdItems, nullptr);
     api->OnTick(OnTick, nullptr);
     Logf("ready: F6 god, F7 fly, F8 noclip, F9 speed (keys in cheats.ini)");
     return 0;
